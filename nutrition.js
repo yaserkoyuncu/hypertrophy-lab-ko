@@ -100,7 +100,8 @@ async function loadNutrition(create = false) {
     const response = await fetch(DRIVE_API + '/files/' + encodeURIComponent(sheet.id) + '/export?mimeType=text%2Fcsv', {
       headers: { Authorization: 'Bearer ' + driveToken }, cache: 'no-store'
     });
-    if (!response.ok) throw Error(response.status === 401 ? 'Google authorization expired. Reconnect in Settings.' : 'Could not read the meal log (' + response.status + '). Try Refresh.');
+    if (response.status === 401) { clearDriveSession(); throw Error('Google authorization expired. Reconnect in Settings.'); }
+    if (!response.ok) throw Error('Could not read the meal log (' + response.status + '). Try Refresh.');
     const parsed = mealTable(await response.text());
     if (request === mealRequest) Object.assign(mealLog, parsed, { loaded: true });
   } catch (error) {
