@@ -1,6 +1,21 @@
 // The app creates the sheet so the existing drive.file grant covers it on other devices.
 const mealLogTitle = 'Hypertrophy Lab Meal Log';
-const mealColumns = ['Date', 'Meal', 'Description', 'Calories', 'Protein_g'];
+const mealExtra = [
+  ['Carbs_g','carbs','Carbs'], ['Sugar_g','sugar','Sugar'],
+  ['Fat_g','fat','Fat'], ['SaturatedFat_g','saturatedFat','Saturated fat'],
+  ['Fiber_g','fiber','Fiber'], ['Salt_g','salt','Salt']
+];
+const mealRequired = ['Date', 'Meal', 'Description', 'Calories', 'Protein_g'];
+const mealColumns = [...mealRequired, ...mealExtra.map(x => x[0])];
+const mealNumber = x => Math.round(x * 10) / 10;
+function mealDetails(rows) {
+  return '<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:12px">' +
+    mealExtra.map(([,key,label]) => {
+      const known = rows.filter(r => Number.isFinite(r[key]));
+      const amount = known.length ? mealNumber(known.reduce((a,r) => a + r[key], 0)) + ' g' : '—';
+      return '<div><small>' + label + '</small><br><strong>' + amount + '</strong>' + (known.length && known.length < rows.length ? ' <small>(partial)</small>' : '') + '</div>';
+    }).join('') + '</div>';
+}
 const mealSheetType = 'application/vnd.google-apps.spreadsheet';
 const mealLog = { account: '', id: '', rows: [], busy: false, status: '', loaded: false, skipped: 0 };
 let mealDay = '';
@@ -35,8 +50,8 @@ function mealTable(csv) {
   if (quoted) throw Error('The meal sheet contains an incomplete quoted field.');
   row.push(field); table.push(row);
   const headers = table.shift().map(x => x.trim());
-  const indices = mealColumns.map(x => headers.indexOf(x));
-  if (indices.includes(-1)) throw Error('Check the meal sheet headers: ' + mealColumns.join(', '));
+  const indices = mealRequired.map(x => headers.indexOf(x));
+  if (indices.includes(-1)) throw Error('Check the meal sheet headers: ' + mealRequired.join(', '));
   const rows = [];
   let skipped = 0;
   for (const fields of table) {
@@ -44,7 +59,11 @@ function mealTable(csv) {
     const [date, meal, description, calories, protein] = indices.map(i => (fields[i] || '').trim());
     const numeric = x => /^\d+(?:[.,]\d+)?$/.test(x) && Number.isFinite(Number(x.replace(',', '.')));
     if (!calendarParse(date) || !numeric(calories) || !numeric(protein)) { skipped++; continue; }
-    rows.push({ date, meal, description, calories: Number(calories.replace(',', '.')), protein: Number(protein.replace(',', '.')) });
+    const extras = Object.fromEntries(mealExtra.map(([column,key]) => {
+      const v = (fields[headers.indexOf(column)] || '').trim();
+      return [key, numeric(v) ? Number(v.replace(',', '.')) : null];
+    }));
+    rows.push({ date, meal, description, calories: Number(calories.replace(',', '.')), protein: Number(protein.replace(',', '.')), ...extras });
   }
   return { rows, skipped };
 }
@@ -131,7 +150,7 @@ function nutritionPage() {
   const start = calendarISO(calendarAdd(calendarParse(date), -6));
   const week = [...totals].filter(([day]) => day >= start && day <= date);
   const avg = k => Math.round(week.reduce((sum, entry) => sum + entry[1][k], 0) / week.length);
-  const summary = total ? `<div class="stat">${Math.round(total.calories)} kcal</div><strong>${Math.round(total.protein)} g protein</strong>` : '<p>No meals logged for this day.</p>';
-  const entries = meals.map(m => `<div class="card"><h3>${esc(m.meal || 'Meal')}</h3><p>${esc(m.description)}</p><strong>${m.calories} kcal · ${m.protein} g protein</strong></div>`).join('');
-  return heading + `<div class="row between">${sheetLink}${refresh}</div>${mealLog.skipped ? '<p role="status">Excluded incomplete or invalid rows: ' + mealLog.skipped + '. Check dates (YYYY-MM-DD), calories and protein.</p>' : ''}<section class="card hero"><h3>${date === istanbulDay() ? 'Today' : date} · Türkiye time</h3>${summary}</section>${entries}${mealCalendar(date, totals)}${week.length ? '<section class="card"><h3>7-day average</h3><p>' + avg('calories') + ' kcal · ' + avg('protein') + ' g protein per logged day</p><small>' + week.length + ' of 7 days logged through ' + date + '</small></section>' : ''}<p class="muted">Send a meal photo in ChatGPT and ask to log it in “Hypertrophy Lab Meal Log”. Refresh here to see estimates and corrections.</p>`;
+  const summary = total ? `<div class="stat">${Math.round(total.calories)} kcal</div><strong>${mealNumber(total.protein)} g protein</strong>${mealDetails(meals)}<small>Estimated values · — means not recorded</small>` : '<p>No meals logged for this day.</p>';
+  const entries = meals.map(m => `<div class="card"><h3>${esc(m.meal || 'Meal')}</h3><p>${esc(m.description)}</p><strong>${m.calories} kcal · ${m.protein} g protein</strong>${mealDetails([m])}</div>`).join('');
+  return heading + `<div class="row between">${sheetLink}${refresh}</div>${mealLog.skipped ? '<p role="status">Excluded incomplete or invalid rows: ' + mealLog.skipped + '. Check dates (YYYY-MM-DD), calories and protein.</p>' : ''}<section class="card hero"><h3>${date === istanbulDay() ? 'Today' : date} · Türkiye time</h3>${summary}</section>${entries}${mealCalendar(date, totals)}${week.length ? '<section class="card"><h3>7-day average</h3><p>' + avg('calories') + ' kcal · ' + avg('protein') + ' g protein per logged day</p><small>' + week.length + ' of 7 days logged through ' + date + '</small></section>' : ''}<p class="muted">Send a meal photo in ChatGPT and ask to log it in “Hypertrophy Lab Meal Log”. Refresh here to see estimates and corrections. Additional nutrition fields: carbohydrates, sugar, total fat, saturated fat, fiber and salt.</p>`;
 }
