@@ -17,13 +17,13 @@ function mealDetails(rows) {
     }).join('') + '</div>';
 }
 const mealSheetType = 'application/vnd.google-apps.spreadsheet';
-const mealLog = { account: '', id: '', rows: [], busy: false, status: '', loaded: false, skipped: 0 };
+const mealLog = { account: '', id: '', rows: [], busy: false, status: '', loaded: false, skipped: 0, incomplete: new Set(), daySaving: false, dayError: '' };
 let mealDay = '';
 let mealRequest = 0;
 
 function resetNutrition() {
   mealRequest++;
-  Object.assign(mealLog, { account: '', id: '', rows: [], busy: false, status: '', loaded: false, skipped: 0 });
+  Object.assign(mealLog, { account: '', id: '', rows: [], busy: false, status: '', loaded: false, skipped: 0, incomplete: new Set(), daySaving: false, dayError: '' });
   mealDay = '';
 }
 
@@ -78,13 +78,68 @@ async function createMealSheet() {
   });
 }
 
+// Private, app-owned date markers use the existing Drive file scope.
+async function mealDayMarkers(sheetId, date = '') {
+  const q = "trashed = false and appProperties has { key='hypertrophyLab' and value='nutritionIncomplete' } and appProperties has { key='mealSheet' and value='" + sheetId + "' }" + (date ? " and appProperties has { key='mealDate' and value='" + date + "' }" : '');
+  const files = [];
+  let pageToken = '';
+  do {
+    const params = new URLSearchParams({q,fields:'nextPageToken,files(id,appProperties)',pageSize:'100',spaces:'drive'});
+    if (pageToken) params.set('pageToken',pageToken);
+    const result = await driveFetch(DRIVE_API+'/files?'+params);
+    files.push(...(result.files || []));
+    pageToken = result.nextPageToken || '';
+  } while (pageToken);
+  return files.filter(f => calendarParse(f.appProperties?.mealDate));
+}
+async function setMealDayIncomplete(date, incomplete) {
+  if (!calendarParse(date) || !mealLog.id || !mealLog.loaded || mealLog.busy || mealLog.daySaving || !driveReady()) return;
+  const request = mealRequest, sheet = mealLog.id, account = mealLog.account;
+  const current = () => request === mealRequest && account === cloud.accountId && sheet === mealLog.id;
+  mealLog.daySaving = true;
+  mealLog.dayError = '';
+  if (page === 'Nutrition') render();
+  try {
+    const markers = await mealDayMarkers(sheet,date);
+    if (!current()) return;
+    if (incomplete && !markers.length) {
+      const folder = await backupFolder();
+      if (!current()) return;
+      await driveFetch(DRIVE_API+'/files?fields=id',{
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({name:'Incomplete nutrition day '+date,mimeType:'application/octet-stream',parents:[folder],appProperties:{hypertrophyLab:'nutritionIncomplete',mealSheet:sheet,mealDate:date}})
+      });
+    } else if (!incomplete) {
+      for (const marker of markers) {
+        if (!current()) return;
+        await driveFetch(DRIVE_API+'/files/'+encodeURIComponent(marker.id)+'?fields=id,trashed',{
+          method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({trashed:true})
+        });
+      }
+    }
+    if (current()) {
+      const actual = await mealDayMarkers(sheet,date);
+      if (current()) {
+        if (actual.length) mealLog.incomplete.add(date); else mealLog.incomplete.delete(date);
+        if (!!actual.length !== incomplete) mealLog.dayError = 'Day status changed on another device. Please refresh and try again.';
+      }
+    }
+  } catch (e) {
+    if (current()) {
+      mealLog.dayError = 'Could not confirm day status. Refresh before using averages. ' + e.message;
+      mealLog.loaded = false;
+    }
+  } finally {
+    if (current()) { mealLog.daySaving = false; if (page === 'Nutrition') render(); }
+  }
+}
 async function loadNutrition(create = false) {
   if (mealLog.account !== cloud.accountId) resetNutrition();
-  if (mealLog.busy || !driveReady()) return;
+  if (mealLog.busy || mealLog.daySaving || !driveReady()) return;
   const request = ++mealRequest;
   mealLog.account = cloud.accountId;
   mealLog.busy = true;
-  mealLog.status = '';
+  mealLog.status = ''; mealLog.dayError = '';
   if (page === 'Nutrition') render();
   try {
     const matches = await driveList("trashed = false and mimeType = '" + mealSheetType + "' and appProperties has { key='hypertrophyLab' and value='nutrition' }", 'id');
@@ -93,7 +148,7 @@ async function loadNutrition(create = false) {
     const sheet = matches[0] || (create && await createMealSheet());
     if (request !== mealRequest) return;
     if (!sheet) {
-      Object.assign(mealLog, { id: '', rows: [], skipped: 0, loaded: true });
+      Object.assign(mealLog, { id: '', rows: [], skipped: 0, incomplete: new Set(), loaded: true });
       return;
     }
     mealLog.id = sheet.id;
@@ -103,7 +158,8 @@ async function loadNutrition(create = false) {
     if (response.status === 401) { clearDriveSession(); throw Error('Google authorization expired. Reconnect in Settings.'); }
     if (!response.ok) throw Error('Could not read the meal log (' + response.status + '). Try Refresh.');
     const parsed = mealTable(await response.text());
-    if (request === mealRequest) Object.assign(mealLog, parsed, { loaded: true });
+    const markers = await mealDayMarkers(sheet.id);
+    if (request === mealRequest) Object.assign(mealLog, parsed, { loaded: true, incomplete: new Set(markers.map(f=>f.appProperties.mealDate)) });
   } catch (error) {
     if (request === mealRequest) { mealLog.status = error.message; mealLog.loaded = false; }
   } finally {
@@ -125,20 +181,20 @@ function mealCalendar(date, totals) {
   let cells = ['M','T','W','T','F','S','S'].map(d => '<small>' + d + '</small>').join('');
   cells += '<span></span>'.repeat((first.getUTCDay() + 6) % 7);
   for (let d = first; calendarISO(d).startsWith(month); d = calendarAdd(d, 1)) {
-    const key = calendarISO(d), logged = totals.has(key);
-    cells += `<button style="padding:2px;min-height:40px" class="${key === date ? 'primary' : ''}" aria-pressed="${key === date}" aria-label="${key}${logged ? ', meals logged' : ''}" onclick="chooseMealDay('${key}')">${d.getUTCDate()}${logged ? '•' : ''}</button>`;
+    const key = calendarISO(d), logged = totals.has(key), partial = mealLog.incomplete.has(key);
+    cells += `<button style="padding:2px;min-height:40px" class="${key === date ? 'primary' : ''}" aria-pressed="${key === date}" aria-label="${key}${partial ? ', incomplete day' : logged ? ', meals logged' : ''}" onclick="chooseMealDay('${key}')">${d.getUTCDate()}${partial ? '◐' : logged ? '•' : ''}</button>`;
   }
-  return `<section class="card"><div class="row between"><button aria-label="Previous month" onclick="chooseMealDay('${move(-1)}')">‹</button><strong>${title}</strong><button aria-label="Next month" onclick="chooseMealDay('${move(1)}')">›</button></div><div style="display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:3px;text-align:center;margin:12px 0">${cells}</div><div class="row between"><small>• Meals logged</small><button onclick="chooseMealDay(istanbulDay())">Today</button></div></section>`;
+  return `<section class="card"><div class="row between"><button aria-label="Previous month" onclick="chooseMealDay('${move(-1)}')">‹</button><strong>${title}</strong><button aria-label="Next month" onclick="chooseMealDay('${move(1)}')">›</button></div><div style="display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:3px;text-align:center;margin:12px 0">${cells}</div><div class="row between"><small>• Logged · ◐ Incomplete (excluded)</small><button onclick="chooseMealDay(istanbulDay())">Today</button></div></section>`;
 }
 
 function nutritionPage() {
   const heading = '<h2>Nutrition</h2>';
   if (!driveReady()) return heading + '<div class="card"><h3>Connect your meal log</h3><p>Connect Google Drive in Settings, then return to Nutrition.</p><button class="primary" onclick="go(\'Settings\')">Open Settings</button></div>';
   if (mealLog.account !== cloud.accountId) resetNutrition();
-  const refresh = '<button onclick="loadNutrition()"' + (mealLog.busy ? ' disabled' : '') + '>' + (mealLog.busy ? 'Loading…' : 'Refresh') + '</button>';
+  const refresh = '<button onclick="loadNutrition()"' + (mealLog.busy || mealLog.daySaving ? ' disabled' : '') + '>' + (mealLog.busy ? 'Loading…' : 'Refresh') + '</button>';
   const sheetLink = mealLog.id ? `<a style="color:var(--accent)" href="https://docs.google.com/spreadsheets/d/${encodeURIComponent(mealLog.id)}/edit" target="_blank" rel="noopener">Open meal sheet</a>` : '';
   if (mealLog.status) return heading + `<div class="card" role="status"><p>${esc(mealLog.status)}</p>${refresh} ${sheetLink}</div>`;
-  if (!mealLog.loaded) return heading + '<div class="card">' + refresh + '</div>';
+  if (!mealLog.loaded) return heading + '<div class="card">' + (mealLog.dayError ? '<p role="alert">'+esc(mealLog.dayError)+'</p>' : '') + refresh + '</div>';
   if (!mealLog.id) return heading + `<div class="card"><h3>Start your meal log</h3><p>Create a private Google Sheet for meals logged from your photos.</p><button class="primary" onclick="loadNutrition(true)" ${mealLog.busy ? 'disabled' : ''}>Create private meal log</button></div>`;
   const date = mealDay || istanbulDay();
   const totals = new Map();
@@ -149,9 +205,13 @@ function nutritionPage() {
   const meals = mealLog.rows.filter(m => m.date === date);
   const total = totals.get(date);
   const start = calendarISO(calendarAdd(calendarParse(date), -6));
-  const week = [...totals].filter(([day]) => day >= start && day <= date);
+  const loggedWeek = [...totals].filter(([day]) => day >= start && day <= date);
+  const week = loggedWeek.filter(([day]) => !mealLog.incomplete.has(day));
+  const excluded = loggedWeek.length - week.length;
+  const incomplete = mealLog.incomplete.has(date);
+  const dayControl = `<label class="row" style="margin-top:12px"><input type="checkbox" style="width:22px;min-height:22px;accent-color:var(--accent)" ${incomplete?'checked':''} ${mealLog.busy||mealLog.daySaving?'disabled':''} onchange="setMealDayIncomplete('${date}',this.checked)"> Incomplete day — exclude from averages</label><small>${mealLog.daySaving?'Saving day status…':incomplete?'Excluded from averages. Logged meals are kept.':'Logged days are included unless marked incomplete.'}</small>${mealLog.dayError?'<p role="alert">'+esc(mealLog.dayError)+'</p>':''}`;
   const avg = k => Math.round(week.reduce((sum, entry) => sum + entry[1][k], 0) / week.length);
   const summary = total ? `<div class="stat">${Math.round(total.calories)} kcal</div><strong>${mealNumber(total.protein)} g protein</strong>${mealDetails(meals)}<small>Estimated values · — means not recorded</small>` : '<p>No meals logged for this day.</p>';
   const entries = meals.map(m => `<div class="card"><h3>${esc(m.meal || 'Meal')}</h3><p>${esc(m.description)}</p><strong>${m.calories} kcal · ${m.protein} g protein</strong>${mealDetails([m])}</div>`).join('');
-  return heading + `<div class="row between">${sheetLink}${refresh}</div>${mealLog.skipped ? '<p role="status">Excluded incomplete or invalid rows: ' + mealLog.skipped + '. Check dates (YYYY-MM-DD), calories and protein.</p>' : ''}<section class="card hero"><h3>${date === istanbulDay() ? 'Today' : date} · Türkiye time</h3>${summary}</section>${entries}${mealCalendar(date, totals)}${week.length ? '<section class="card"><h3>7-day average</h3><p>' + avg('calories') + ' kcal · ' + avg('protein') + ' g protein per logged day</p><small>' + week.length + ' of 7 days logged through ' + date + '</small></section>' : ''}<p class="muted">Send a meal photo in ChatGPT and ask to log it in “Hypertrophy Lab Meal Log”. Refresh here to see estimates and corrections. Additional nutrition fields: carbohydrates, sugar, total fat, saturated fat, fiber and salt.</p>`;
+  return heading + `<div class="row between">${sheetLink}${refresh}</div>${mealLog.skipped ? '<p role="status">Excluded incomplete or invalid rows: ' + mealLog.skipped + '. Check dates (YYYY-MM-DD), calories and protein.</p>' : ''}<section class="card hero"><h3>${date === istanbulDay() ? 'Today' : date} · Türkiye time</h3>${summary}${dayControl}</section>${entries}${mealCalendar(date, totals)}<section class="card"><h3>7-day average</h3>${week.length ? '<p>'+avg('calories')+' kcal · '+avg('protein')+' g protein per included day</p>' : '<p>No eligible logged days in this period.</p>'}<small>${week.length} included of 7 days · ${excluded} incomplete logged day(s) excluded · through ${date}</small></section><p class="muted">Send a meal photo in ChatGPT and ask to log it in “Hypertrophy Lab Meal Log”. Refresh here to see estimates and corrections. Additional nutrition fields: carbohydrates, sugar, total fat, saturated fat, fiber and salt.</p>`;
 }
