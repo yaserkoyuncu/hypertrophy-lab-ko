@@ -17,13 +17,13 @@ function mealDetails(rows) {
     }).join('') + '</div>';
 }
 const mealSheetType = 'application/vnd.google-apps.spreadsheet';
-const mealLog = { account: '', id: '', rows: [], busy: false, status: '', loaded: false, skipped: 0, incomplete: new Set(), daySaving: false, dayError: '' };
+const mealLog = { account: '', id: '', rows: [], busy: false, status: '', loaded: false, lastRead: 0, skipped: 0, incomplete: new Set(), daySaving: false, dayError: '' };
 let mealDay = '';
 let mealRequest = 0;
 
 function resetNutrition() {
   mealRequest++;
-  Object.assign(mealLog, { account: '', id: '', rows: [], busy: false, status: '', loaded: false, skipped: 0, incomplete: new Set(), daySaving: false, dayError: '' });
+  Object.assign(mealLog, { account: '', id: '', rows: [], busy: false, status: '', loaded: false, lastRead: 0, skipped: 0, incomplete: new Set(), daySaving: false, dayError: '' });
   mealDay = '';
 }
 
@@ -148,18 +148,21 @@ async function loadNutrition(create = false) {
     const sheet = matches[0] || (create && await createMealSheet());
     if (request !== mealRequest) return;
     if (!sheet) {
-      Object.assign(mealLog, { id: '', rows: [], skipped: 0, incomplete: new Set(), loaded: true });
+      Object.assign(mealLog, { id: '', rows: [], skipped: 0, incomplete: new Set(), loaded: true, lastRead: 0 });
       return;
     }
-    mealLog.id = sheet.id;
+    if (!driveReady()) throw Error('Drive paused. Reconnect to refresh.');
+    const token = driveToken;
     const response = await fetch(DRIVE_API + '/files/' + encodeURIComponent(sheet.id) + '/export?mimeType=text%2Fcsv', {
-      headers: { Authorization: 'Bearer ' + driveToken }, cache: 'no-store'
+      headers: { Authorization: 'Bearer ' + token }, cache: 'no-store'
     });
-    if (response.status === 401) { clearDriveSession(); throw Error('Google authorization expired. Reconnect in Settings.'); }
+    if (request !== mealRequest) return;
+    if (response.status === 401) { expireDriveSession(token); throw Error('Google access expired. Reconnect to refresh.'); }
     if (!response.ok) throw Error('Could not read the meal log (' + response.status + '). Try Refresh.');
     const parsed = mealTable(await response.text());
+    if (request !== mealRequest) return;
     const markers = await mealDayMarkers(sheet.id);
-    if (request === mealRequest) Object.assign(mealLog, parsed, { loaded: true, incomplete: new Set(markers.map(f=>f.appProperties.mealDate)) });
+    if (request === mealRequest) Object.assign(mealLog, parsed, { id: sheet.id, loaded: true, lastRead: Date.now(), incomplete: new Set(markers.map(f=>f.appProperties.mealDate)) });
   } catch (error) {
     if (request === mealRequest) { mealLog.status = error.message; mealLog.loaded = false; }
   } finally {
@@ -189,12 +192,16 @@ function mealCalendar(date, totals) {
 
 function nutritionPage() {
   const heading = '<h2>Nutrition</h2>';
-  if (!driveReady()) return heading + '<div class="card"><h3>Connect your meal log</h3><p>Connect Google Drive in Settings, then return to Nutrition.</p><button class="primary" onclick="go(\'Settings\')">Open Settings</button></div>';
   if (mealLog.account !== cloud.accountId) resetNutrition();
-  const refresh = '<button onclick="loadNutrition()"' + (mealLog.busy || mealLog.daySaving ? ' disabled' : '') + '>' + (mealLog.busy ? 'Loading…' : 'Refresh') + '</button>';
+  if (!cloud.clientId) return heading + '<div class="card"><h3>Set up your meal log</h3><p>Add your Google client ID in Settings to get started.</p><button class="primary" onclick="go(\'Settings\')">Open Settings</button></div>';
+  const paused = !driveReady();
+  // Only reuse meals already in memory for this account. Never save a second copy on disk.
+  if (paused && !mealLog.lastRead) return heading + '<p class="muted">Connect Drive above to load your private meal log.</p>';
+  const refresh = paused ? '<small>Read-only · Last updated ' + esc(new Date(mealLog.lastRead).toLocaleString()) + '</small>' :
+    '<button onclick="loadNutrition()"' + (mealLog.busy || mealLog.daySaving ? ' disabled' : '') + '>' + (mealLog.busy ? 'Loading…' : 'Refresh') + '</button>';
   const sheetLink = mealLog.id ? `<a style="color:var(--accent)" href="https://docs.google.com/spreadsheets/d/${encodeURIComponent(mealLog.id)}/edit" target="_blank" rel="noopener">Open meal sheet</a>` : '';
-  if (mealLog.status) return heading + `<div class="card" role="status"><p>${esc(mealLog.status)}</p>${refresh} ${sheetLink}</div>`;
-  if (!mealLog.loaded) return heading + '<div class="card">' + (mealLog.dayError ? '<p role="alert">'+esc(mealLog.dayError)+'</p>' : '') + refresh + '</div>';
+  if (!paused && mealLog.status) return heading + `<div class="card" role="status"><p>${esc(mealLog.status)}</p>${refresh} ${sheetLink}</div>`;
+  if (!paused && !mealLog.loaded) return heading + '<div class="card">' + (mealLog.dayError ? '<p role="alert">'+esc(mealLog.dayError)+'</p>' : '') + refresh + '</div>';
   if (!mealLog.id) return heading + `<div class="card"><h3>Start your meal log</h3><p>Create a private Google Sheet for meals logged from your photos.</p><button class="primary" onclick="loadNutrition(true)" ${mealLog.busy ? 'disabled' : ''}>Create private meal log</button></div>`;
   const date = mealDay || istanbulDay();
   const totals = new Map();
@@ -209,7 +216,7 @@ function nutritionPage() {
   const week = loggedWeek.filter(([day]) => !mealLog.incomplete.has(day));
   const excluded = loggedWeek.length - week.length;
   const incomplete = mealLog.incomplete.has(date);
-  const dayControl = `<label class="row" style="margin-top:12px"><input type="checkbox" style="width:22px;min-height:22px;accent-color:var(--accent)" ${incomplete?'checked':''} ${mealLog.busy||mealLog.daySaving?'disabled':''} onchange="setMealDayIncomplete('${date}',this.checked)"> Incomplete day — exclude from averages</label><small>${mealLog.daySaving?'Saving day status…':incomplete?'Excluded from averages. Logged meals are kept.':'Logged days are included unless marked incomplete.'}</small>${mealLog.dayError?'<p role="alert">'+esc(mealLog.dayError)+'</p>':''}`;
+  const dayControl = paused ? '<small>' + (mealLog.dayError ? esc(mealLog.dayError) : incomplete ? 'Incomplete day · excluded from averages' : 'Reconnect Drive to update this day.') + '</small>' : `<label class="row" style="margin-top:12px"><input type="checkbox" style="width:22px;min-height:22px;accent-color:var(--accent)" ${incomplete?'checked':''} ${mealLog.busy||mealLog.daySaving?'disabled':''} onchange="setMealDayIncomplete('${date}',this.checked)"> Incomplete day — exclude from averages</label><small>${mealLog.daySaving?'Saving day status…':incomplete?'Excluded from averages. Logged meals are kept.':'Logged days are included unless marked incomplete.'}</small>${mealLog.dayError?'<p role="alert">'+esc(mealLog.dayError)+'</p>':''}`;
   const avg = k => Math.round(week.reduce((sum, entry) => sum + entry[1][k], 0) / week.length);
   const summary = total ? `<div class="stat">${Math.round(total.calories)} kcal</div><strong>${mealNumber(total.protein)} g protein</strong>${mealDetails(meals)}<small>Estimated values · — means not recorded</small>` : '<p>No meals logged for this day.</p>';
   const entries = meals.map(m => `<div class="card"><h3>${esc(m.meal || 'Meal')}</h3><p>${esc(m.description)}</p><strong>${m.calories} kcal · ${m.protein} g protein</strong>${mealDetails([m])}</div>`).join('');
